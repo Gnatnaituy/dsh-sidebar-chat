@@ -25,6 +25,8 @@ function createReactStub() {
   let cursor = 0
   /** Effects queued by the current render pass, run by `flushEffects`. */
   let effects = []
+  /** Cleanups returned by the effects that have run, applied by `flushCleanups`. */
+  let cleanups = []
   /**
    * Start rendering one component: hooks are addressed per component, so two
    * renders of the same component see each other's state.
@@ -50,7 +52,19 @@ function createReactStub() {
   const flushEffects = () => {
     const queued = effects
     effects = []
-    for (const effect of queued) effect()
+    for (const effect of queued) {
+      const cleanup = effect()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+    }
+  }
+
+  /**
+   * Run the queued effect cleanups, the way React does when a component
+   * unmounts. Tests that need teardown behaviour call this explicitly.
+   */
+  const flushCleanups = () => {
+    const queued = cleanups.splice(0)
+    for (const cleanup of queued.reverse()) cleanup()
   }
 
   class Component {
@@ -105,7 +119,7 @@ function createReactStub() {
       return getSnapshot()
     },
   }
-  return { React, begin, flushEffects }
+  return { React, begin, flushEffects, flushCleanups }
 }
 
 /**
@@ -217,6 +231,8 @@ function createKitStub(React) {
         onClick: props.onClick,
         disabled: props.disabled,
         title: props.title,
+        // The real kit spreads its remaining props onto the button.
+        'aria-pressed': props['aria-pressed'],
         'data-pill': props.active === true ? 'on' : 'off',
         'data-dsh-sc': props['data-dsh-sc'],
       },
@@ -319,9 +335,9 @@ function createKitStub(React) {
  */
 async function loadClient(options = {}) {
   const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const { React, begin, flushEffects } = createReactStub()
+  const { React, begin, flushEffects, flushCleanups } = createReactStub()
   /** The render harness `deepRender` drives. */
-  const react = { React, begin, flushEffects }
+  const react = { React, begin, flushEffects, flushCleanups }
   let definition
   /** A localStorage good enough for the tab's two preference keys. */
   const storage = new Map()
@@ -336,12 +352,30 @@ async function loadClient(options = {}) {
   }
   /** Style elements this page has, keyed by id, mirroring a live DOM. */
   const styles = new Map()
+  /**
+   * Page-level listeners, by event type.
+   *
+   * The tab watches `visibilitychange` to re-ask the host what it offers, so the
+   * harness has to be able to fire one the way a real `document` does.
+   */
+  const listeners = new Map()
   const sandbox = {
     window: windowStub,
     document: {
+      hidden: false,
       getElementById: (id) => styles.get(id) ?? null,
       createElement: () => ({ style: {} }),
       head: { appendChild: (node) => styles.set(node.id, node) },
+      addEventListener: (type, handler) => {
+        listeners.set(type, (listeners.get(type) ?? []).concat([handler]))
+      },
+      removeEventListener: (type, handler) => {
+        listeners.set(type, (listeners.get(type) ?? []).filter((row) => row !== handler))
+      },
+      dispatchEvent: (event) => {
+        for (const handler of listeners.get(event.type) ?? []) handler(event)
+        return true
+      },
     },
     URL,
     TextDecoder,
@@ -385,7 +419,7 @@ async function loadClient(options = {}) {
     return deepRender(body(props), react)
   }
 
-  return { plugin, react, renderBody, windowStub, styles, kit }
+  return { plugin, react, renderBody, windowStub, document: sandbox.document, styles, kit }
 }
 
 /**
@@ -610,8 +644,8 @@ describe('client bundle', () => {
 
     const tree = renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-tally' }, sidebar: {}, panel: {} }) })
     assertRenderable(tree)
-    const tallies = elementsOf(tree, 'div')
-      .filter((node) => node.props['data-dsh-sc'] === 'tally')
+    const tallies = elementsOf(tree, 'span')
+      .filter((node) => node.props['data-dsh-sc'] === 'tally-text')
       .map((node) => textsOf(node).map(String).join(''))
     assert.deepEqual(tallies, [
       '输入 120 · 输出 34 tokens · 耗时 2.6 秒',
@@ -619,7 +653,20 @@ describe('client bundle', () => {
       '输入 8 · 输出 2 tokens',
       '耗时 1 分 1 秒',
       '输入 3 · 输出 0 tokens',
-    ], 'one line per settled turn, in transcript order')
+    ], 'one line per turn that has something to report, in transcript order')
+
+    // The copy button rides at the end of that same row rather than on a line
+    // of its own, and a turn with no numbers still gets the row for the button.
+    const rows = elementsOf(tree, 'div').filter((node) => node.props['data-dsh-sc'] === 'tally')
+    const copiesPerRow = rows.map(
+      (row) => elementsOf(row, 'button').filter((node) => node.props['data-dsh-sc'] === 'copy').length,
+    )
+    assert.deepEqual(copiesPerRow, [1, 1, 1, 1, 1, 0], 'each settled answer copies from its tally line; a live one cannot yet')
+    assert.equal(
+      elementsOf(rows[4], 'span').filter((node) => node.props['data-dsh-sc'] === 'tally-text').length,
+      0,
+      'the optimistic row with nothing to tally is the button on its own',
+    )
   })
 
   it('names both composer chips the way the chat web does', async () => {
@@ -686,7 +733,15 @@ describe('client bundle', () => {
     // the assistant's raw text — and nothing throws.
     assert.ok(texts.includes('**一张图**'))
     assert.ok(texts.includes('这是什么？'))
-    assert.ok(texts.some((text) => text.includes('RATE_LIMIT') && text.includes('慢一点')))
+    // The host-composed message is what a reader can act on; the raw provider
+    // code stays in the tooltip instead of being printed in the transcript.
+    assert.ok(texts.includes('慢一点'), 'the failed turn shows its actionable message')
+    assert.ok(
+      !texts.some((text) => text.startsWith('RATE_LIMIT')),
+      'the raw provider code is not part of the visible text',
+    )
+    const failureRow = elementsOf(tree, 'div').find((node) => node.props.title === '错误码：RATE_LIMIT')
+    assert.ok(failureRow !== undefined, 'the code is still available on hover')
     assert.ok(
       texts.includes('输入 5 · 输出 7 tokens · 耗时 4.2 秒'),
       'the elapsed time sits after the token counts, on the same meta line',
@@ -1145,21 +1200,38 @@ describe('client bundle', () => {
     const state = plugin._internal.stateOf('tab-search')
     assert.equal(state.get().searchOn, true, '联网 starts on')
 
-    // No search provider in this deployment: the chip shows but cannot be used.
+    // No search provider in this deployment: the chip shows, dimmed and off,
+    // and a click re-probes instead of leaving the reader with a dead control.
     state.set({ status: 'ready', conversation: { id: 'c-1', title: 't', messages: [] }, catalogSearch: false })
     let toggle = toggleOf(renderBody(body, { useTabInfo: () => info }))
     assert.ok(toggle !== undefined, 'the composer carries a search chip')
-    assert.equal(toggle.props.disabled, true, 'disabled while the deployment has no search provider')
-    assert.equal(toggle.props['data-pill'], 'on', 'the default state reads as on')
+    assert.equal(toggle.props.disabled, undefined, 'it is still a button, so it can be clicked to re-ask')
+    assert.equal(toggle.props['data-pill'], 'off', 'no provider behind it reads as off')
+    assert.ok(String(toggle.props.className).includes('dsh-sc-chipUnavailable'), 'and is visibly dimmed')
     assert.ok(textsOf(toggle).some((text) => String(text).includes('联网')), 'the chip is labelled, not just an icon')
+    toggle.props.onClick()
+    for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.match(state.get().notice, /模型目录暂时不可用/, 'a failed re-probe says so instead of doing nothing')
 
     // Available, and explicitly turned off: it reads as off and can be clicked back on.
     state.set({ catalogSearch: true, searchOn: false })
     toggle = toggleOf(renderBody(body, { useTabInfo: () => info }))
-    assert.equal(toggle.props.disabled, false)
+    assert.equal(toggle.props.disabled, undefined, 'it is clickable while available')
     assert.equal(toggle.props['data-pill'], 'off')
+    assert.ok(
+      !String(toggle.props.className).includes('dsh-sc-chipOn'),
+      'a chip that is off must not wear the on-palette class',
+    )
+    assert.equal(toggle.props['aria-pressed'], false)
     toggle.props.onClick()
     assert.equal(state.get().searchOn, true)
+
+    // …and the very same chip now visibly reads as on. The class is what the
+    // stylesheet keys the blue state off, so a click has feedback.
+    toggle = toggleOf(renderBody(body, { useTabInfo: () => info }))
+    assert.equal(toggle.props['data-pill'], 'on')
+    assert.ok(String(toggle.props.className).includes('dsh-sc-chipOn'), 'turning it on must paint the on state')
+    assert.equal(toggle.props['aria-pressed'], true)
   })
 
   it('keeps the effort chip out of the picker until a model with efforts is chosen', async () => {
@@ -1250,6 +1322,94 @@ describe('client bundle', () => {
 
     // The stored conversation carries no `search` field at all.
     assert.equal(plugin._internal.stateOf('tab-legacy').get().searchOn, true)
+  })
+
+  it('starts a new conversation with 联网 on even after a turn had it off', async () => {
+    const posted = []
+    const fetchStub = async (url, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const path = String(url)
+      if (path.endsWith('/conversations') && method === 'POST') {
+        posted.push(JSON.parse(init.body))
+        return jsonResponse({ ok: true, conversation: { id: 'c-new', title: '新对话', provider: 'p', model: 'm', search: true, messages: [] } })
+      }
+      // Nothing stored yet, so resuming the tab starts a conversation.
+      if (path.endsWith('/conversations')) return jsonResponse({ ok: true, conversations: [] })
+      if (path.includes('/models')) return jsonResponse({ ok: true, search: true, default: { provider: 'p', model: 'm' }, groups: [], failures: [] })
+      return jsonResponse({ ok: false, error: 'unexpected ' + method + ' ' + path }, false)
+    }
+
+    const { plugin, react, renderBody } = await loadClient({ withPrimitives: true, fetch: fetchStub })
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+
+    // The tab was left with 联网 switched off, which is what every later
+    // conversation then inherited.
+    plugin._internal.stateOf('tab-off').set({ status: 'ready', provider: 'p', model: 'm', searchOn: false })
+    renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-off' }, sidebar: {}, panel: {} }) })
+    react.flushEffects()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    assert.equal(posted.length, 1, 'the empty store starts one conversation')
+    assert.equal(posted[0].search, true, 'a new conversation asks for the web regardless of the last toggle')
+    assert.equal(plugin._internal.stateOf('tab-off').get().searchOn, true)
+  })
+
+  it('re-reads a catalog that reported no search provider instead of trusting it for the page', async () => {
+    const modelsCalls = []
+    const fetchStub = async (url) => {
+      const path = String(url)
+      if (path.includes('/models')) {
+        modelsCalls.push(path)
+        // The host answers `search` from whichever web provider is mounted at
+        // request time: the first answer can predate it.
+        const search = modelsCalls.length > 1
+        return jsonResponse({ ok: true, search, default: { provider: 'p', model: 'm' }, groups: [], failures: [] })
+      }
+      if (path.endsWith('/conversations')) return jsonResponse({ ok: true, conversations: [{ id: 'c-1', title: '旧的', updatedAt: 3, messageCount: 1, model: 'm' }] })
+      if (path.endsWith('/conversations/c-1')) {
+        return jsonResponse({ ok: true, conversation: { id: 'c-1', title: '旧的', provider: 'p', model: 'm', search: true, messages: [] } })
+      }
+      return jsonResponse({ ok: false, error: 'unexpected ' + path }, false)
+    }
+
+    const loaded = await loadClient({ withPrimitives: true, fetch: fetchStub })
+    const { plugin, react, renderBody } = loaded
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+
+    // The tab has been open since before the web provider existed, so its cached
+    // catalog says there is no search — the answer that greys the chip out for
+    // the rest of the page's life.
+    const state = plugin._internal.stateOf('tab-stale')
+    state.set({ status: 'ready', catalog: { search: false, groups: [], failures: [] }, catalogSearch: false, searchOn: false })
+    const page = loaded.document
+    const tree = renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-stale' }, sidebar: {}, panel: {} }) })
+    react.flushEffects()
+    // The mount path is several awaits deep (catalog, then conversation), so
+    // give the real timers more than one turn of the loop to settle.
+    for (let tick = 0; tick < 40; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(modelsCalls.length, 1, 'the mount reads the catalog once')
+    assert.equal(state.get().catalogSearch, false, 'and keeps the answer it got')
+
+    // The reader leaves the page and comes back — by then the host has the web
+    // provider mounted, and the answer on the tab is stale.
+    page.dispatchEvent({ type: 'visibilitychange' })
+    for (let tick = 0; tick < 40; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+
+    assert.equal(modelsCalls.length, 2, 'the stale answer is re-read on the way back')
+    assert.equal(state.get().catalogSearch, true, 'the answer that exists now is the one kept')
+    // The chip is usable again from inside the same page, without a refresh.
+    const after = renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-stale' }, sidebar: {}, panel: {} }) })
+    const toggle = elementsOf(after, 'button').find((node) => node.props['data-dsh-sc'] === 'search-toggle')
+    assert.equal(Boolean(toggle.props.disabled), false, 'the chip is no longer disabled')
+
+    // …and a second return does not ask again, because the answer is good now.
+    page.dispatchEvent({ type: 'visibilitychange' })
+    for (let tick = 0; tick < 10; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(modelsCalls.length, 2, 'a catalog that reports search is not re-read')
   })
 
   it('renders search activity: running, sources, and failure', async () => {
@@ -1369,5 +1529,471 @@ describe('client bundle', () => {
     unsubscribe()
     first.set({ draft: 'bye' })
     assert.equal(notifications, 1)
+  })
+})
+
+/**
+ * A response whose SSE reader is released by the test.
+ *
+ * The first frame (normally `start`) is delivered immediately; the rest wait
+ * for `release()`. That is what lets a test hold a turn open while it switches
+ * conversations, exactly as a reader would.
+ */
+function gatedChatResponse(events, release, gateAt = 1) {
+  const encoder = new TextEncoder()
+  const frames = events.map((event) => `data: ${JSON.stringify(event)}\n\n`)
+  let at = 0
+  return {
+    ok: true,
+    status: 200,
+    text: async () => '',
+    body: {
+      getReader: () => ({
+        async read() {
+          if (at === gateAt) await release
+          if (at >= frames.length) return { done: true, value: undefined }
+          const value = encoder.encode(frames[at])
+          at += 1
+          return { done: false, value }
+        },
+        async cancel() {},
+      }),
+    },
+  }
+}
+
+/** A deferred promise a test can resolve from outside. */
+function deferred() {
+  let resolve
+  const promise = new Promise((settle) => {
+    resolve = settle
+  })
+  return { promise, resolve }
+}
+
+describe('tab lifecycle and turn ownership', () => {
+  it("runs one mount's side effects when the shell has two copies of the tab", async () => {
+    const calls = []
+    const fetchStub = async (url, init) => {
+      const path = String(url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      calls.push(method + ' ' + path)
+      if (path.includes('/models')) {
+        return jsonResponse({ ok: true, search: true, default: { provider: 'p', model: 'm' }, groups: [], failures: [] })
+      }
+      if (path.endsWith('/dsh-sidebar-chat/conversations') && method === 'POST') {
+        return jsonResponse({ ok: true, conversation: { id: 'c-1', title: '新对话', provider: 'p', model: 'm', search: true, messages: [] } })
+      }
+      if (path.endsWith('/dsh-sidebar-chat/conversations')) return jsonResponse({ ok: true, conversations: [] })
+      if (path.endsWith('/conversations/c-1')) {
+        return jsonResponse({ ok: true, conversation: { id: 'c-1', title: '新对话', provider: 'p', model: 'm', search: true, messages: [] } })
+      }
+      return jsonResponse({ ok: false, error: 'unexpected ' + method + ' ' + path }, false)
+    }
+    const { plugin, react, renderBody, document: page } = await loadClient({ withPrimitives: true, fetch: fetchStub })
+    let added = 0
+    const originalAdd = page.addEventListener
+    page.addEventListener = (type, handler) => {
+      added += 1
+      originalAdd(type, handler)
+    }
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+    const info = { tab: { id: 'tab-two-copies' }, sidebar: {}, panel: {} }
+    // The shell keeps a hidden copy for the non-current session: two bodies,
+    // one shared state.
+    renderBody(body, { useTabInfo: () => info })
+    renderBody(body, { useTabInfo: () => info })
+    react.flushEffects()
+    for (let tick = 0; tick < 40; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const created = calls.filter((call) => call.startsWith('POST ') && call.endsWith('/dsh-sidebar-chat/conversations'))
+    assert.equal(created.length, 1, 'two mounted copies must create one conversation, not two')
+    const catalogs = calls.filter((call) => call.endsWith('/dsh-sidebar-chat/models'))
+    assert.equal(catalogs.length, 1, 'the catalog is read once for the tab')
+    assert.equal(added, 1, 'one visibility watcher, not one per copy')
+    const state = plugin._internal.stateOf('tab-two-copies')
+    assert.equal(state.get().conversation.id, 'c-1')
+    assert.equal(state.get().conversations.length, 1)
+
+    // Closing every copy detaches the watcher.
+    let removed = 0
+    const originalRemove = page.removeEventListener
+    page.removeEventListener = (type, handler) => {
+      removed += 1
+      originalRemove(type, handler)
+    }
+    react.flushCleanups()
+    assert.equal(removed, 1, 'the tab watcher is removed when the last copy unmounts')
+  })
+
+  it('still loads the stored history when the model catalog is down', async () => {
+    let catalogCalls = 0
+    const fetchStub = async (url) => {
+      const path = String(url)
+      if (path.includes('/models')) {
+        catalogCalls += 1
+        // The first read fails (host still coming up); the one triggered by
+        // returning to the page answers.
+        if (catalogCalls === 1) return jsonResponse({ ok: false, error: '目录服务暂时不可用' }, false)
+        return jsonResponse({ ok: true, search: true, default: { provider: 'p', model: 'm' }, groups: [], failures: [] })
+      }
+      if (path.endsWith('/dsh-sidebar-chat/conversations')) {
+        return jsonResponse({ ok: true, conversations: [{ id: 'c-1', title: '旧的', updatedAt: 1, messageCount: 1 }] })
+      }
+      if (path.endsWith('/conversations/c-1')) {
+        return jsonResponse({ ok: true, conversation: { id: 'c-1', title: '旧的', provider: 'p', model: 'm', search: true, messages: [] } })
+      }
+      return jsonResponse({ ok: false, error: 'unexpected ' + path }, false)
+    }
+    const loaded = await loadClient({ withPrimitives: true, fetch: fetchStub })
+    const { plugin, react, renderBody } = loaded
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+    renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-catalog-down' }, sidebar: {}, panel: {} }) })
+    react.flushEffects()
+    for (let tick = 0; tick < 40; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const state = plugin._internal.stateOf('tab-catalog-down')
+    assert.equal(state.get().status, 'ready', 'history is independent of the catalog')
+    assert.equal(state.get().conversation.id, 'c-1')
+    assert.match(state.get().catalogError, /目录服务暂时不可用/)
+
+    // Coming back to the page re-asks; the answer that exists now is kept.
+    loaded.document.dispatchEvent({ type: 'visibilitychange' })
+    for (let tick = 0; tick < 40; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(state.get().catalogSearch, true, 'the 联网 chip is usable again without a reload')
+    assert.equal(state.get().catalogError, '')
+    assert.equal(catalogCalls, 2, 'one re-read per return, not a loop')
+  })
+
+  it('keeps the conversation the reader switched to when an old turn lands late', async () => {
+    const gate = deferred()
+    const calls = []
+    let chatSignal = null
+    const conversations = [
+      { id: 'c-1', title: '一', updatedAt: 2, messageCount: 0 },
+      { id: 'c-2', title: '二', updatedAt: 1, messageCount: 0 },
+    ]
+    const fetchStub = async (url, init) => {
+      const path = String(url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      calls.push(method + ' ' + path)
+      if (path.includes('/models')) {
+        return jsonResponse({ ok: true, search: true, default: { provider: 'p', model: 'm' }, groups: [], failures: [] })
+      }
+      if (path.endsWith('/dsh-sidebar-chat/conversations')) return jsonResponse({ ok: true, conversations })
+      if (path.endsWith('/conversations/c-1') || path.endsWith('/conversations/c-2')) {
+        const id = path.endsWith('/c-1') ? 'c-1' : 'c-2'
+        return jsonResponse({ ok: true, conversation: { id, title: id, provider: 'p', model: 'm', search: true, messages: [] } })
+      }
+      if (path.endsWith('/dsh-sidebar-chat/chat')) {
+        chatSignal = init?.signal
+        return gatedChatResponse(
+          [
+            { type: 'start', runId: 'r-1' },
+            { type: 'delta', text: '迟到的回答' },
+            { type: 'done' },
+          ],
+          gate.promise,
+        )
+      }
+      if (path.endsWith('/dsh-sidebar-chat/stop')) return jsonResponse({ ok: true })
+      return jsonResponse({ ok: false, error: 'unexpected ' + method + ' ' + path }, false)
+    }
+    const { plugin, react, renderBody } = await loadClient({ withPrimitives: true, fetch: fetchStub })
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+    const info = { tab: { id: 'tab-switch' }, sidebar: {}, panel: {} }
+    renderBody(body, { useTabInfo: () => info })
+    react.flushEffects()
+    for (let tick = 0; tick < 40; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+    const state = plugin._internal.stateOf('tab-switch')
+    assert.equal(state.get().conversation.id, 'c-1')
+
+    // Send, let the stream deliver `start`, then leave for the other conversation.
+    state.set({ draft: '问题' })
+    const tree = renderBody(body, { useTabInfo: () => info })
+    const send = elementsOf(tree, 'button').find((node) => node.props['data-dsh-sc'] === 'send')
+    const turn = send.props.onClick()
+    for (let tick = 0; tick < 10; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(state.get().streaming, true)
+
+    state.set({ menu: 'conversations' })
+    const menuTree = renderBody(body, { useTabInfo: () => info })
+    const target = elementsOf(menuTree, 'button').find((node) => node.props['data-menu-item'] === 'conversation:c-2')
+    assert.ok(target !== undefined, 'the conversation menu offers the other conversation')
+    await target.props.onClick()
+    assert.equal(state.get().conversation.id, 'c-2')
+    assert.equal(chatSignal?.aborted, true, 'the abandoned turn aborts its own reader, not just the host run')
+
+    gate.resolve()
+    await turn
+    assert.equal(state.get().conversation.id, 'c-2', 'the abandoned turn must not drag the tab back')
+    assert.equal(state.get().streaming, false)
+    assert.ok(
+      calls.some((call) => call.startsWith('POST ') && call.endsWith('/dsh-sidebar-chat/stop')),
+      'the abandoned turn was told to stop on the host',
+    )
+  })
+
+  it('sends the stop to the host even when stop is pressed before the run id arrives', async () => {
+    const gate = deferred()
+    const calls = []
+    const fetchStub = async (url, init) => {
+      const path = String(url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (path.endsWith('/dsh-sidebar-chat/chat')) {
+        // Hold the stream before its very first frame, so the reader can press
+        // stop while no run id exists yet. The host answers a stop with ABORTED.
+        return gatedChatResponse(
+          [
+            { type: 'start', runId: 'r-early' },
+            { type: 'error', code: 'ABORTED', message: '已停止生成' },
+          ],
+          gate.promise,
+          0,
+        )
+      }
+      if (path.endsWith('/dsh-sidebar-chat/stop')) {
+        calls.push('stop ' + JSON.parse(init.body).runId)
+        return jsonResponse({ ok: true })
+      }
+      if (path.includes('/models')) {
+        return jsonResponse({ ok: true, search: true, default: { provider: 'p', model: 'm' }, groups: [], failures: [] })
+      }
+      if (path.endsWith('/dsh-sidebar-chat/conversations')) {
+        return jsonResponse({ ok: true, conversations: [{ id: 'c-1', title: '一', updatedAt: 1, messageCount: 0 }] })
+      }
+      if (path.endsWith('/conversations/c-1')) {
+        return jsonResponse({ ok: true, conversation: { id: 'c-1', title: '一', provider: 'p', model: 'm', search: true, messages: [] } })
+      }
+      return jsonResponse({ ok: false, error: 'unexpected ' + method + ' ' + path }, false)
+    }
+    const { plugin, react, renderBody } = await loadClient({ withPrimitives: true, fetch: fetchStub })
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+    const info = { tab: { id: 'tab-early-stop' }, sidebar: {}, panel: {} }
+    renderBody(body, { useTabInfo: () => info })
+    react.flushEffects()
+    for (let tick = 0; tick < 40; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+    const state = plugin._internal.stateOf('tab-early-stop')
+
+    state.set({ draft: '问题' })
+    const tree = renderBody(body, { useTabInfo: () => info })
+    const send = elementsOf(tree, 'button').find((node) => node.props['data-dsh-sc'] === 'send')
+    const turn = send.props.onClick()
+    for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const streamingTree = renderBody(body, { useTabInfo: () => info })
+    const stop = elementsOf(streamingTree, 'button').find((node) => node.props['data-dsh-sc'] === 'stop')
+    assert.ok(stop !== undefined, 'a live turn offers the stop button')
+    stop.props.onClick()
+    assert.equal(calls.length, 0, 'no run id is known yet, so the host has not been told')
+
+    gate.resolve()
+    await turn
+    assert.deepEqual(calls, ['stop r-early'], 'the stop is sent as soon as the run id arrives')
+    assert.equal(state.get().error, '', 'a stop the reader asked for is not announced as an error')
+  })
+
+  it('reads CRLF frames and a last frame without a blank line', async () => {
+    const encoder = new TextEncoder()
+    const frames = [
+      'data: {"type":"start","runId":"r-1"}\r\n\r\n',
+      'data: {"type":"delta","text":"你好"}\r\n\r\n',
+      'data: {"type":"done"}',
+    ]
+    let at = 0
+    const fetchStub = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '',
+      body: {
+        getReader: () => ({
+          async read() {
+            if (at >= frames.length) return { done: true, value: undefined }
+            const value = encoder.encode(frames[at])
+            at += 1
+            return { done: false, value }
+          },
+          async cancel() {},
+        }),
+      },
+    })
+    const { plugin } = await loadClient({ fetch: fetchStub })
+    const events = []
+    await plugin._internal.streamTurn({}, (event) => events.push(event))
+    assert.deepEqual(events.map((event) => event.type), ['start', 'delta', 'done'])
+    assert.equal(events[1].text, '你好')
+  })
+
+  it('streams and settles a normal turn without the ownership gate interfering', async () => {
+    let stored = { id: 'c-1', title: '一', provider: 'p', model: 'm', search: true, messages: [] }
+    const fetchStub = async (url, init) => {
+      const path = String(url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (path.includes('/models')) {
+        return jsonResponse({ ok: true, search: true, default: { provider: 'p', model: 'm' }, groups: [], failures: [] })
+      }
+      if (path.endsWith('/dsh-sidebar-chat/conversations') && method === 'GET') {
+        return jsonResponse({ ok: true, conversations: [{ id: 'c-1', title: '一', updatedAt: 1, messageCount: 0 }] })
+      }
+      if (path.endsWith('/conversations/c-1')) return jsonResponse({ ok: true, conversation: stored })
+      if (path.endsWith('/dsh-sidebar-chat/chat')) {
+        // By the time the tab re-reads the transcript the host has committed
+        // both rows under its own ids — the optimistic rows must give way.
+        stored = {
+          id: 'c-1',
+          title: '一',
+          provider: 'p',
+          model: 'm',
+          search: true,
+          messages: [
+            { id: 'm-user', role: 'user', text: '问题', at: 2, attachments: [] },
+            { id: 'm-answer', role: 'assistant', text: '正常回答', at: 3, status: 'done', durationMs: 900 },
+          ],
+        }
+        return gatedChatResponse(
+          [
+            { type: 'start', runId: 'r-normal' },
+            { type: 'delta', text: '正常' },
+            { type: 'delta', text: '回答' },
+            { type: 'done' },
+          ],
+          Promise.resolve(),
+          99,
+        )
+      }
+      return jsonResponse({ ok: false, error: 'unexpected ' + method + ' ' + path }, false)
+    }
+    const { plugin, react, renderBody } = await loadClient({ withPrimitives: true, fetch: fetchStub })
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+    const info = { tab: { id: 'tab-normal' }, sidebar: {}, panel: {} }
+    renderBody(body, { useTabInfo: () => info })
+    react.flushEffects()
+    for (let tick = 0; tick < 40; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const state = plugin._internal.stateOf('tab-normal')
+    assert.equal(state.get().status, 'ready')
+    state.set({ draft: '问题' })
+    const tree = renderBody(body, { useTabInfo: () => info })
+    const send = elementsOf(tree, 'button').find((node) => node.props['data-dsh-sc'] === 'send')
+    await send.props.onClick()
+
+    assert.equal(state.get().streaming, false)
+    assert.equal(state.get().error, '')
+    assert.equal(state.get().status, 'ready')
+    const messages = state.get().conversation.messages
+    assert.equal(
+      Array.from(messages, (message) => message.id).join(','),
+      'm-user,m-answer',
+      'the settled transcript replaces the optimistic rows',
+    )
+    assert.equal(messages[1].text, '正常回答')
+    assert.equal(messages[1].status, 'done')
+  })
+})
+
+describe('composer and transcript affordances', () => {
+  it('offers a way back to the bottom and lets a notice be dismissed', async () => {
+    const { plugin, renderBody } = await loadClient({ withPrimitives: true })
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+    const state = plugin._internal.stateOf('tab-affordances')
+    state.set({
+      status: 'ready',
+      conversation: { id: 'c-1', title: '一', provider: 'p', model: 'm', messages: [{ id: 'u1', role: 'user', text: '嗨', at: 1 }] },
+      atBottom: false,
+      error: '请求失败了一次',
+    })
+    const tree = renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-affordances' }, sidebar: {}, panel: {} }) })
+
+    const jump = elementsOf(tree, 'button').find((node) => node.props['data-dsh-sc'] === 'jump-to-bottom')
+    assert.ok(jump !== undefined, 'an out-of-bottom transcript offers the jump control')
+    jump.props.onClick()
+    assert.equal(state.get().atBottom, true)
+
+    const dismiss = elementsOf(tree, 'button').find((node) => node.props['data-dsh-sc'] === 'dismiss-error')
+    assert.ok(dismiss !== undefined, 'the error alert is dismissible')
+    dismiss.props.onClick()
+    assert.equal(state.get().error, '')
+
+    const input = elementsOf(tree, 'textarea')[0]
+    assert.equal(input.props['aria-label'], '给 DeepSeek 发送消息', 'the composer has an accessible name')
+  })
+
+  it('does not send while an image is still uploading', async () => {
+    const { plugin, renderBody } = await loadClient({ withPrimitives: true })
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+    const state = plugin._internal.stateOf('tab-uploading')
+    state.set({
+      status: 'ready',
+      provider: 'p',
+      model: 'm',
+      conversation: { id: 'c-1', title: '一', provider: 'p', model: 'm', messages: [] },
+      draft: '这张图是什么？',
+      uploading: 1,
+    })
+    const uploading = renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-uploading' }, sidebar: {}, panel: {} }) })
+    const sendWhile = elementsOf(uploading, 'button').find((node) => node.props['data-dsh-sc'] === 'send')
+    assert.equal(sendWhile.props.disabled, true, 'the send button waits for the upload')
+
+    state.set({ uploading: 0 })
+    const ready = renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-uploading' }, sidebar: {}, panel: {} }) })
+    const sendReady = elementsOf(ready, 'button').find((node) => node.props['data-dsh-sc'] === 'send')
+    assert.equal(Boolean(sendReady.props.disabled), false)
+  })
+
+  it('asks twice before deleting a conversation', async () => {
+    const calls = []
+    const fetchStub = async (url, init) => {
+      const path = String(url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      calls.push(method + ' ' + path)
+      if (path.endsWith('/dsh-sidebar-chat/conversations') && method === 'DELETE') return jsonResponse({ ok: true })
+      if (path.endsWith('/dsh-sidebar-chat/conversations') && method === 'POST') {
+        return jsonResponse({ ok: true, conversation: { id: 'c-new', title: '新对话', provider: 'p', model: 'm', search: true, messages: [] } })
+      }
+      if (path.endsWith('/dsh-sidebar-chat/conversations')) return jsonResponse({ ok: true, conversations: [] })
+      if (path.endsWith('/dsh-sidebar-chat/models')) {
+        return jsonResponse({ ok: true, search: true, default: { provider: 'p', model: 'm' }, groups: [], failures: [] })
+      }
+      if (path.endsWith('/conversations/c-new')) {
+        return jsonResponse({ ok: true, conversation: { id: 'c-new', title: '新对话', provider: 'p', model: 'm', search: true, messages: [] } })
+      }
+      return jsonResponse({ ok: false, error: 'unexpected ' + method + ' ' + path }, false)
+    }
+    const { plugin, renderBody } = await loadClient({ withPrimitives: true, fetch: fetchStub })
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+    const state = plugin._internal.stateOf('tab-delete')
+    state.set({
+      status: 'ready',
+      menu: 'conversations',
+      conversations: [{ id: 'c-1', title: '一', updatedAt: 1, messageCount: 1 }],
+      conversation: { id: 'c-1', title: '一', provider: 'p', model: 'm', messages: [{ id: 'u1', role: 'user', text: '嗨', at: 1 }] },
+    })
+    const tree = renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-delete' }, sidebar: {}, panel: {} }) })
+    const first = elementsOf(tree, 'button').find((node) => node.props['data-menu-item'] === 'action:delete')
+    assert.ok(first !== undefined)
+    first.props.onClick()
+    assert.equal(calls.filter((call) => call.startsWith('DELETE')).length, 0, 'the first click only arms the action')
+
+    const armed = renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-delete' }, sidebar: {}, panel: {} }) })
+    assert.ok(textsOf(armed).includes('再点一次确认删除'), 'the row says what the second click does')
+    const second = elementsOf(armed, 'button').find((node) => node.props['data-menu-item'] === 'action:delete')
+    await second.props.onClick()
+    assert.equal(calls.filter((call) => call.startsWith('DELETE')).length, 1, 'the second click deletes once')
   })
 })

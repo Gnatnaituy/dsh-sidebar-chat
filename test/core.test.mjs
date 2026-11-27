@@ -1,12 +1,14 @@
 /**
  * Unit tests for the parts of dsh-sidebar-chat that do not need a harness:
- * the temp-file store, the transcript store, and transcript→message building.
+ * the temp-file store, the transcript store, transcript→message building, and
+ * the HTTP routes behind a real `node:http` server.
  *
  * Run with `node --test test/`.
  */
 
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import http from 'node:http'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
@@ -24,6 +26,7 @@ import {
   streamTurn,
 } from '../lib/chat.js'
 import { ConversationStore, createConversation, deriveTitle, summaryOf } from '../lib/conversations.js'
+import { apply } from '../lib/index.js'
 import { TempStore, safeDisplayName } from '../lib/temps.js'
 
 /** A one-pixel PNG, so the stores deal with real bytes. */
@@ -33,12 +36,21 @@ const PNG = Buffer.from(
 )
 
 let root
+let previousTmpDir
 
 before(async () => {
   root = await mkdtemp(join(tmpdir(), 'dsh-sidebar-chat-test-'))
+  // The plugin's attachment store roots itself under `os.tmpdir()`. Point that
+  // at the test tree so a route test never sweeps the attachments of the DSH
+  // instance that happens to be running on this machine.
+  previousTmpDir = process.env.TMPDIR
+  process.env.TMPDIR = join(root, 'os-tmp')
+  await mkdir(process.env.TMPDIR, { recursive: true })
 })
 
 after(async () => {
+  if (previousTmpDir === undefined) delete process.env.TMPDIR
+  else process.env.TMPDIR = previousTmpDir
   await rm(root, { recursive: true, force: true })
 })
 
@@ -463,6 +475,21 @@ describe('runTurn (the search loop)', () => {
     assert.deepEqual(repaired, { queries: ['queries 是 数组 才对'] })
   })
 
+  it('replays a malformed tool call with repaired arguments', async () => {
+    // finish kind "tool-calls" keeps the call replayable, but its arguments are
+    // not valid JSON: the next request must not carry it verbatim.
+    const llm = scriptedLlm([searchRound('call-broken', '{"queries":["北京 天气'), answerRound('好的。')])
+    const events = await collect({ ...base, llm, executeTool: async () => ({ text: 'ok', queries: [], sources: [] }) })
+
+    const sent = llm.lastOptions.messages
+    const asking = sent.find(
+      (message) => message.role === 'assistant' && message.content.some((part) => part.type === 'tool-call'),
+    )
+    const call = asking.content.find((part) => part.type === 'tool-call')
+    assert.deepEqual(JSON.parse(call.arguments), { queries: ['北京 天气'] }, 'the replayed arguments must be valid JSON')
+    assert.equal(events.at(-1).type, 'done')
+  })
+
   it('sanitizes queries before they reach the provider', () => {
     const withNewline = '  北京 \n 天气  '
     assert.deepEqual(sanitizeQueries([withNewline, '', 'x'.repeat(500)]), ['北京 天气', 'x'.repeat(200)])
@@ -642,5 +669,685 @@ describe('capability helpers', () => {
   it('names the failure a user can act on', () => {
     const described = describeFailure({ code: 'MISSING_CREDENTIAL', message: 'no key' }, { provider: 'p', model: 'm' })
     assert.match(described.message, /API Key/)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Concurrency, SSE lifecycle, and route contract
+//
+// These tests mount the real `apply()` on a fake Cordis context and a real
+// `node:http` server, so a turn goes over the wire exactly as the tab drives it.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** A one-pixel PNG as a request body. */
+const pngBody = () => PNG
+
+/** Sleep for a few milliseconds. */
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** Wait until `check()` returns true, or give up. */
+async function waitFor(check, { timeout = 4000, interval = 20 } = {}) {
+  const deadline = Date.now() + timeout
+  while (Date.now() < deadline) {
+    if (await check()) return true
+    await sleep(interval)
+  }
+  return false
+}
+
+/** The terminal chunk a provider adapter emits when its signal fires. */
+const abortedFinish = () => ({ type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted' } } })
+
+/**
+ * A scripted fake `llm` service.
+ *
+ * `rounds[i]` is a chunk list, or `(options) => chunk list`, and the last round
+ * repeats. Every entry may be a chunk or an async function producing one; the
+ * generator watches `options.signal` between entries and finishes with an
+ * aborted reason, which is what a real adapter does.
+ */
+function scriptedLlm(rounds, options = {}) {
+  const state = { calls: 0, options: [] }
+  return {
+    state,
+    listProviders: () => options.providers ?? [{ id: 'fake-provider', name: 'Fake Provider' }],
+    listModels: async (providerId) =>
+      options.models?.[providerId] ?? [{ id: 'fake-model', name: 'Fake Model', inputModalities: ['text', 'image'] }],
+    resolveModelInfo: async (providerId, modelId) =>
+      options.modelInfo?.[`${providerId}/${modelId}`] ?? {
+        inputModalities: ['text'],
+        context: { contextWindow: 1000 },
+        reasoning: { efforts: [{ id: 'low', name: 'Low' }], defaultEffort: 'low' },
+      },
+    stream(streamOptions) {
+      state.options.push(streamOptions)
+      const round = Math.min(state.calls, rounds.length - 1)
+      state.calls += 1
+      const script = typeof rounds[round] === 'function' ? rounds[round](streamOptions) : rounds[round]
+      return (async function* generate() {
+        for (const entry of script) {
+          if (streamOptions.signal?.aborted) {
+            yield abortedFinish()
+            return
+          }
+          const produced = typeof entry === 'function' ? await entry(streamOptions) : entry
+          if (produced === undefined) continue
+          if (streamOptions.signal?.aborted) {
+            yield abortedFinish()
+            return
+          }
+          yield produced
+        }
+      })()
+    },
+  }
+}
+
+/** A round that answers with text, optionally in delayed chunks. */
+function answerChunks(text, { delay = 0, size = 3 } = {}) {
+  const chunks = []
+  for (let index = 0; index < text.length; index += size) {
+    const piece = text.slice(index, index + size)
+    chunks.push(
+      delay > 0
+        ? async () => {
+            await sleep(delay)
+            return { type: 'text-delta', index: 0, text: piece }
+          }
+        : { type: 'text-delta', index: 0, text: piece },
+    )
+  }
+  chunks.push({ type: 'finish', reason: { kind: 'stop' } })
+  return chunks
+}
+
+/** A round that asks for one web search. */
+function searchChunks(id, args) {
+  return [
+    { type: 'tool-call-delta', index: 0, id, name: 'web_search', argumentsDelta: args },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ]
+}
+
+/**
+ * Start the plugin on a fake Cordis context behind a real HTTP server.
+ * @param options - `{ llm, services }`.
+ * @returns `{ base, home, warnings, services, stop }`.
+ */
+async function startHost(options = {}) {
+  const home = await mkdtemp(join(root, 'host-'))
+  await mkdir(join(home, 'sessions'), { recursive: true })
+  let handler
+  const disposers = []
+  const warnings = []
+  const services = {
+    dshHomePath: () => home,
+    agentDefaultModel: {
+      currentSelection: () => ({ provider: 'fake-provider', model: 'fake-model', reasoningEffort: 'low' }),
+    },
+    attachments: {
+      async saveImages(items) {
+        return items.map((item, index) => ({
+          attachmentId: `sha256:${index}`,
+          mediaType: item.mediaType,
+          bytes: item.data?.byteLength ?? 0,
+        }))
+      },
+    },
+    web: {
+      async search({ query }) {
+        return { sources: [{ url: `https://example.com/${encodeURIComponent(query)}`, title: query }] }
+      },
+    },
+    clientModules: { graph: () => ({ entries: [] }) },
+    ...options.services,
+  }
+  if (options.llm !== undefined) services.llm = options.llm
+  services.webServer = {
+    register(spec) {
+      handler = spec.handler
+      return () => {
+        handler = undefined
+      }
+    },
+  }
+  const ctx = {
+    logger: { info: () => {}, warn: (line) => warnings.push(String(line)) },
+    get: (name) => services[name],
+    effect: (factory) => {
+      const dispose = factory()
+      disposers.push(typeof dispose === 'function' ? dispose : () => {})
+      return dispose
+    },
+  }
+  apply(ctx)
+  if (handler === undefined) throw new Error('the plugin did not register its route')
+
+  const server = http.createServer((req, res) => {
+    Promise.resolve(handler(req, res)).catch((error) => {
+      warnings.push(`handler: ${String(error)}`)
+      try {
+        res.destroy()
+      } catch {}
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/dsh-sidebar-chat`
+
+  async function stop() {
+    for (const dispose of disposers.reverse()) {
+      try {
+        dispose()
+      } catch {}
+    }
+    await new Promise((resolve) => {
+      server.close(resolve)
+      server.closeAllConnections?.()
+    })
+    await rm(home, { recursive: true, force: true })
+  }
+
+  return { base, home, warnings, services, stop }
+}
+
+/** Call one JSON route. */
+async function apiCall(base, path, options = {}) {
+  const response = await fetch(`${base}${path}`, options)
+  const text = await response.text()
+  let body
+  try {
+    body = text.length === 0 ? {} : JSON.parse(text)
+  } catch {
+    body = undefined
+  }
+  return { status: response.status, body, text }
+}
+
+/** Create one conversation through the route. */
+async function newConversation(base, body = {}) {
+  const result = await apiCall(base, '/conversations', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  return result.body.conversation
+}
+
+/** Read one conversation through the route. */
+async function readConversation(base, id) {
+  const result = await apiCall(base, `/conversations/${encodeURIComponent(id)}`)
+  return result.body.conversation
+}
+
+/** POST one turn and collect its decoded events. */
+async function streamChat(base, body, options = {}) {
+  const events = []
+  const response = await fetch(`${base}/chat`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  })
+  if (!response.ok) return { status: response.status, text: await response.text(), events }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    while (true) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      buffer += decoder.decode(chunk.value, { stream: true })
+      let boundary
+      while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, boundary)
+        buffer = buffer.slice(boundary + 2)
+        for (const line of frame.split('\n')) {
+          if (!line.startsWith('data:')) continue
+          const event = JSON.parse(line.slice(5).trim())
+          events.push(event)
+          if (options.onEvent !== undefined) options.onEvent(event)
+        }
+      }
+    }
+  } catch (error) {
+    events.push({ __reader: String(error?.message ?? error) })
+  }
+  return { status: response.status, events }
+}
+
+describe('ConversationStore under concurrent writers', () => {
+  it('persists many conversations saved at the same time', async () => {
+    const store = new ConversationStore({ dir: join(root, 'concurrent-saves') })
+    const conversations = Array.from({ length: 16 }, (_unused, index) => {
+      const conversation = createConversation({ provider: 'p', model: 'm' })
+      conversation.messages.push({ id: `m-${index}`, role: 'user', text: `hi ${index}`, attachments: [], at: index })
+      return conversation
+    })
+
+    const results = await Promise.allSettled(conversations.map((conversation) => store.save(conversation)))
+    const rejected = results.filter((row) => row.status === 'rejected')
+    assert.deepEqual(rejected.map((row) => String(row.reason)), [], 'no save may lose the temp-file race')
+    assert.equal((await store.list()).length, 16)
+    const index = JSON.parse(await readFile(join(store.dir, 'index.json'), 'utf8'))
+    assert.equal(index.conversations.length, 16)
+  })
+
+  it('persists a conversation saved twice at the same time', async () => {
+    const store = new ConversationStore({ dir: join(root, 'concurrent-same-save') })
+    const conversation = createConversation({ provider: 'p', model: 'm' })
+    conversation.messages.push({ id: 'm-1', role: 'user', text: 'one', attachments: [], at: 1 })
+
+    const results = await Promise.allSettled([store.save(conversation), store.save(conversation)])
+    assert.deepEqual(results.map((row) => row.status), ['fulfilled', 'fulfilled'])
+    const stored = await store.get(conversation.id)
+    assert.equal(stored.messages[0].text, 'one')
+  })
+
+  it('retries the first load after it failed instead of caching the rejection', async () => {
+    const blocker = join(root, 'blocked-conversations')
+    await writeFile(blocker, 'a file where a directory should be')
+    const store = new ConversationStore({ dir: join(blocker, 'conversations') })
+
+    await assert.rejects(() => store.list())
+    await rm(blocker, { force: true })
+    assert.deepEqual(await store.list(), [])
+  })
+})
+
+describe('TempStore under concurrent writers', () => {
+  it('stores and reads many attachments at the same time', async () => {
+    const store = new TempStore({ root: join(root, 'concurrent-attachments') })
+    const records = await Promise.all(
+      Array.from({ length: 6 }, (_unused, index) =>
+        store.put({ bytes: PNG, mediaType: 'image/png', name: `${index}.png` }),
+      ),
+    )
+    assert.equal((await store.list()).length, 6)
+
+    const reads = await Promise.all(records.flatMap((record) => [store.read(record.id), store.read(record.id), store.read(record.id)]))
+    const missing = reads.filter((row) => row === undefined)
+    assert.deepEqual(missing, [], 'every concurrent read must find its record')
+    for (const read of reads) assert.deepEqual(Buffer.from(read.bytes), PNG)
+  })
+
+  it('retries the first load after it failed instead of caching the rejection', async () => {
+    const blocker = join(root, 'blocked-temps')
+    await writeFile(blocker, 'a file where a directory should be')
+    const store = new TempStore({ root: join(blocker, 'temps') })
+
+    await assert.rejects(() => store.list())
+    await rm(blocker, { force: true })
+    assert.deepEqual(await store.list(), [])
+  })
+})
+
+describe('host routes', () => {
+  it('streams one turn and commits both messages', async () => {
+    const host = await startHost({ llm: scriptedLlm([answerChunks('你好，世界')]) })
+    try {
+      const conversation = await newConversation(host.base)
+      const { status, events } = await streamChat(host.base, { conversationId: conversation.id, text: '你好' })
+      assert.equal(status, 200)
+      assert.deepEqual(events.map((event) => event.type), ['start', 'delta', 'delta', 'done'])
+      assert.ok(events.every((event) => typeof event.runId === 'string' && event.runId.length > 0))
+
+      const stored = await readConversation(host.base, conversation.id)
+      assert.deepEqual(
+        stored.messages.map((message) => [message.role, message.text, message.status ?? null]),
+        [
+          ['user', '你好', null],
+          ['assistant', '你好，世界', 'done'],
+        ],
+      )
+      assert.equal(stored.title, '你好')
+      assert.ok(stored.messages.at(-1).durationMs >= 1)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('keeps one live turn per conversation and loses no message', async () => {
+    const llm = scriptedLlm([answerChunks('第一回合的回答', { delay: 120 }), answerChunks('第二回合的回答', { delay: 10 })])
+    const host = await startHost({ llm })
+    try {
+      const conversation = await newConversation(host.base)
+      let started
+      const firstStarted = new Promise((resolve) => {
+        started = resolve
+      })
+      const first = streamChat(
+        host.base,
+        { conversationId: conversation.id, text: '第一个问题' },
+        {
+          onEvent(event) {
+            if (event.type === 'start') started()
+          },
+        },
+      )
+      await firstStarted
+      const second = await streamChat(host.base, { conversationId: conversation.id, text: '第二个问题' })
+      const firstResult = await first
+
+      assert.equal(firstResult.status, 200)
+      assert.equal(second.status, 200)
+      assert.ok(second.events.some((event) => event.type === 'done'), 'the newest turn answers')
+      assert.ok(
+        firstResult.events.some((event) => event.type === 'error' && event.code === 'ABORTED'),
+        'the superseded turn is stopped, not silently dropped',
+      )
+
+      const stored = await readConversation(host.base, conversation.id)
+      const users = stored.messages.filter((message) => message.role === 'user').map((message) => message.text)
+      assert.deepEqual(users, ['第一个问题', '第二个问题'], 'neither user message is lost')
+      const assistants = stored.messages.filter((message) => message.role === 'assistant')
+      assert.equal(assistants.length, 2)
+      assert.equal(assistants.at(-1).text, '第二回合的回答')
+      assert.equal(assistants.at(-1).status, 'done')
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('keeps a rename and model switch made while the turn streamed', async () => {
+    const llm = scriptedLlm([answerChunks('一个需要一点时间的回答。', { delay: 60 })])
+    const host = await startHost({ llm })
+    try {
+      const conversation = await newConversation(host.base)
+      let patched
+      const patchedPromise = new Promise((resolve) => {
+        patched = resolve
+      })
+      const turn = streamChat(
+        host.base,
+        { conversationId: conversation.id, text: '慢回答' },
+        {
+          onEvent(event) {
+            if (event.type !== 'start') return
+            apiCall(host.base, `/conversations/${conversation.id}`, {
+              method: 'PATCH',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ title: '用户改的标题', model: 'another-model', search: false }),
+            }).then(patched)
+          },
+        },
+      )
+      await patchedPromise
+      const result = await turn
+      assert.equal(result.status, 200)
+
+      const stored = await readConversation(host.base, conversation.id)
+      assert.equal(stored.title, '用户改的标题')
+      assert.equal(stored.model, 'another-model')
+      assert.equal(stored.search, false)
+      assert.equal(stored.messages.at(-1).role, 'assistant', 'the answer is still committed')
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('does not resurrect a conversation deleted mid-turn', async () => {
+    const llm = scriptedLlm([answerChunks('这条回答不该把会话带回来。', { delay: 40 })])
+    const host = await startHost({ llm })
+    try {
+      const conversation = await newConversation(host.base)
+      let deleted
+      const deletedPromise = new Promise((resolve) => {
+        deleted = resolve
+      })
+      const turn = streamChat(
+        host.base,
+        { conversationId: conversation.id, text: '删除中途' },
+        {
+          onEvent(event) {
+            if (event.type !== 'start') return
+            apiCall(host.base, `/conversations/${conversation.id}`, { method: 'DELETE' }).then(deleted)
+          },
+        },
+      )
+      await deletedPromise
+      const result = await turn
+      assert.equal(result.status, 200)
+
+      await waitFor(async () => (await apiCall(host.base, '/conversations')).body.conversations.length === 0)
+      const after = await apiCall(host.base, `/conversations/${conversation.id}`)
+      assert.equal(after.status, 404, 'the turn must not write the conversation back')
+      assert.deepEqual((await apiCall(host.base, '/conversations')).body.conversations, [])
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('aborts the provider when the client disconnects mid-answer', async () => {
+    const llm = scriptedLlm([answerChunks('这段回答在客户端离开后不应该被读完。', { delay: 40, size: 2 })])
+    const host = await startHost({ llm })
+    try {
+      const conversation = await newConversation(host.base)
+      const controller = new AbortController()
+      let disconnected = false
+      await streamChat(
+        host.base,
+        { conversationId: conversation.id, text: '长回答' },
+        {
+          signal: controller.signal,
+          onEvent(event) {
+            if (event.type !== 'delta' || disconnected) return
+            disconnected = true
+            controller.abort()
+          },
+        },
+      )
+      assert.ok(disconnected, 'the test must have disconnected after the first delta')
+
+      const settled = await waitFor(async () => {
+        const stored = await readConversation(host.base, conversation.id)
+        const assistant = stored?.messages?.find((message) => message.role === 'assistant')
+        return assistant !== undefined && assistant.status !== 'streaming'
+      })
+      assert.ok(settled, 'the aborted turn is still committed')
+      assert.equal(llm.state.options[0].signal.aborted, true)
+      const stored = await readConversation(host.base, conversation.id)
+      const assistant = stored.messages.at(-1)
+      assert.equal(assistant.status, 'aborted')
+      assert.ok(assistant.text.length < '这段回答在客户端离开后不应该被读完。'.length, 'the turn stopped early')
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('sends exactly one done event per turn, even when the round cap hints', async () => {
+    const rounds = []
+    for (let round = 0; round < 5; round += 1) rounds.push(searchChunks(`call-${round}`, `{"queries":["q${round}"]}`))
+    rounds.push(answerChunks('综合答案。'))
+    const llm = scriptedLlm(rounds)
+    const host = await startHost({ llm })
+    try {
+      const conversation = await newConversation(host.base, { search: true })
+      const { events } = await streamChat(host.base, { conversationId: conversation.id, text: '深挖一下' })
+      const done = events.filter((event) => event.type === 'done')
+      assert.equal(done.length, 1, 'a progress notice must not be forwarded as a done')
+      assert.equal(events.at(-1).type, 'done')
+      assert.ok(
+        events.some((event) => event.type === 'notice' && /综合资料/.test(event.message ?? '')),
+        'the synthesis hint still reaches the tab as a notice',
+      )
+      assert.equal(events.filter((event) => event.type === 'tool').length, 10)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('records a single-chunk reasoning span', async () => {
+    const llm = scriptedLlm([
+      [
+        { type: 'reasoning-delta', index: 0, text: '想一下' },
+        { type: 'text-delta', index: 0, text: '答案' },
+        { type: 'finish', reason: { kind: 'stop' } },
+      ],
+    ])
+    const host = await startHost({ llm })
+    try {
+      const conversation = await newConversation(host.base)
+      await streamChat(host.base, { conversationId: conversation.id, text: '想想' })
+      const stored = await readConversation(host.base, conversation.id)
+      const assistant = stored.messages.at(-1)
+      assert.equal(assistant.reasoning, '想一下')
+      assert.ok(Number.isFinite(assistant.reasoningMs) && assistant.reasoningMs >= 1, `reasoningMs was ${assistant.reasoningMs}`)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('serves several attachments fetched at the same time', async () => {
+    const host = await startHost({ llm: scriptedLlm([answerChunks('ok')]) })
+    try {
+      const ids = []
+      for (let index = 0; index < 3; index += 1) {
+        const upload = await fetch(`${host.base}/attachments?name=${index}.png`, {
+          method: 'POST',
+          headers: { 'content-type': 'image/png' },
+          body: pngBody(),
+        })
+        const payload = await upload.json()
+        assert.equal(upload.status, 200)
+        ids.push(payload.attachment.id)
+      }
+
+      const responses = await Promise.all(ids.map((id) => fetch(`${host.base}/attachments/${id}`)))
+      const statuses = responses.map((response) => response.status)
+      assert.deepEqual(statuses, [200, 200, 200], 'rendering a transcript with several images must not 500')
+      for (const response of responses) assert.equal((await response.arrayBuffer()).byteLength, PNG.byteLength)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('creates two conversations at the same time', async () => {
+    const host = await startHost({ llm: scriptedLlm([answerChunks('ok')]) })
+    try {
+      const results = await Promise.all([
+        apiCall(host.base, '/conversations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+        apiCall(host.base, '/conversations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+      ])
+      assert.deepEqual(results.map((result) => result.status), [200, 200])
+      assert.equal((await apiCall(host.base, '/conversations')).body.conversations.length, 2)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('persists the search toggle through PATCH', async () => {
+    const host = await startHost({ llm: scriptedLlm([answerChunks('ok')]) })
+    try {
+      const conversation = await newConversation(host.base, { search: true })
+      const patched = await apiCall(host.base, `/conversations/${conversation.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ search: false }),
+      })
+      assert.equal(patched.status, 200)
+      assert.equal((await readConversation(host.base, conversation.id)).search, false)
+
+      await apiCall(host.base, `/conversations/${conversation.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ search: true }),
+      })
+      assert.equal((await readConversation(host.base, conversation.id)).search, true)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('answers a malformed path encoding with 400', async () => {
+    const host = await startHost({ llm: scriptedLlm([answerChunks('ok')]) })
+    try {
+      const conversation = await newConversation(host.base)
+      for (const path of ['/conversations/%E0%A4%A', '/attachments/%E0%A4%A']) {
+        const result = await apiCall(host.base, path)
+        assert.equal(result.status, 400, `${path} must be a bad request, not a server error`)
+        assert.match(result.body.error, /路径编码不合法/)
+      }
+      const stillThere = await apiCall(host.base, `/conversations/${conversation.id}`)
+      assert.equal(stillThere.status, 200)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('answers a malformed JSON body with 400', async () => {
+    const host = await startHost({ llm: scriptedLlm([answerChunks('ok')]) })
+    try {
+      const conversation = await newConversation(host.base)
+      const result = await apiCall(host.base, '/chat', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{ this is not json',
+      })
+      assert.equal(result.status, 400)
+      assert.match(result.body.error, /合法的 JSON/)
+      assert.equal(conversation.messages.length, 0)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('keeps a provider whose reasoning has no efforts list', async () => {
+    const llm = scriptedLlm([answerChunks('ok')], {
+      providers: [{ id: 'partial-provider', name: 'Partial Provider' }],
+      models: { 'partial-provider': [{ id: 'partial-model', name: 'Partial Model' }] },
+      modelInfo: { 'partial-provider/partial-model': { inputModalities: ['text'], reasoning: { defaultEffort: 'high' } } },
+    })
+    const host = await startHost({ llm })
+    try {
+      const result = await apiCall(host.base, '/models')
+      assert.equal(result.status, 200)
+      assert.deepEqual(result.body.failures, [])
+      assert.equal(result.body.groups.length, 1)
+      assert.equal(result.body.groups[0].models[0].id, 'partial-model')
+      assert.equal(result.body.groups[0].models[0].reasoning, undefined)
+    } finally {
+      await host.stop()
+    }
+  })
+})
+
+describe('host routes: attachment admission', () => {
+  it('remembers the durable image reference once it was admitted', async () => {
+    let admissions = 0
+    const host = await startHost({
+      llm: scriptedLlm([answerChunks('看到图了。'), answerChunks('还看到了。')]),
+      services: {
+        attachments: {
+          async saveImages(items) {
+            admissions += 1
+            return items.map((item, index) => ({
+              attachmentId: `sha256:${admissions}-${index}`,
+              mediaType: item.mediaType,
+              bytes: item.data?.byteLength ?? 0,
+            }))
+          },
+        },
+      },
+    })
+    try {
+      const conversation = await newConversation(host.base)
+      const upload = await fetch(`${host.base}/attachments?name=cat.png`, {
+        method: 'POST',
+        headers: { 'content-type': 'image/png' },
+        body: pngBody(),
+      })
+      const attachment = (await upload.json()).attachment
+
+      await streamChat(host.base, { conversationId: conversation.id, text: '这是什么', attachmentIds: [attachment.id] })
+      const first = await readConversation(host.base, conversation.id)
+      assert.ok(first.messages[0].attachments[0].ref, 'the admitted reference is written back onto the message')
+
+      await streamChat(host.base, { conversationId: conversation.id, text: '再看看' })
+      const second = await readConversation(host.base, conversation.id)
+      assert.deepEqual(second.messages[0].attachments[0].ref, first.messages[0].attachments[0].ref)
+      assert.equal(admissions, 1, 'an admitted image is not encoded again on the next turn')
+    } finally {
+      await host.stop()
+    }
   })
 })
