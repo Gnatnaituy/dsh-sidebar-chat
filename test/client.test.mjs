@@ -839,13 +839,20 @@ describe('client bundle', () => {
     assert.equal(markdown[0].props['data-md'], 'streaming', 'the streaming flag reaches the renderer')
     assert.ok(elementsOf(tree, 'div').some((node) => node.props['data-disclosure'] !== undefined), 'reasoning uses the kit disclosure')
 
-    // The conversation menu lists the stored conversation plus both actions.
-    const actions = elementsOf(tree, 'button')
-      .filter((node) => node.props['data-menu-item'] !== undefined)
-      .map((node) => node.props['data-menu-item'])
-    assert.ok(actions.includes('conversation:c-9'))
-    assert.ok(actions.includes('action:new'))
-    assert.ok(actions.includes('action:delete'))
+    // The conversation panel lists the stored conversation plus its actions.
+    const rows = elementsOf(tree, 'button').filter(
+      (node) => node.props['data-dsh-sc'] === 'conversation-row',
+    )
+    assert.deepEqual(
+      rows.map((node) => node.props['data-conversation-id']),
+      ['c-9'],
+    )
+    const scoped = elementsOf(tree, 'button').map((node) => node.props['data-dsh-sc'])
+    assert.ok(scoped.includes('conversation-new'), 'the panel can start a conversation')
+    assert.ok(scoped.includes('conversation-delete-button'), 'a row can be deleted')
+    assert.ok(scoped.includes('conversation-rename-button'), 'a row can be renamed')
+    const inputs = elementsOf(tree, 'input').map((node) => node.props['data-dsh-sc'])
+    assert.ok(inputs.includes('conversation-search'), 'the panel is searchable')
   })
 
   it('hands the shell markdown renderer its complete chrome vocabulary', async () => {
@@ -942,7 +949,7 @@ describe('client bundle', () => {
     const info = { tab: { id: 'tab-hidden' }, sidebar: {}, panel: {} }
     const props = { useTabInfo: () => info }
     const menuRows = (tree) =>
-      elementsOf(tree, 'button').filter((node) => String(node.props['data-menu-item'] || '').startsWith('conversation:'))
+      elementsOf(tree, 'button').filter((node) => node.props['data-dsh-sc'] === 'conversation-row')
 
     const state = plugin._internal.stateOf('tab-hidden')
     state.set({
@@ -1724,7 +1731,9 @@ describe('tab lifecycle and turn ownership', () => {
 
     state.set({ menu: 'conversations' })
     const menuTree = renderBody(body, { useTabInfo: () => info })
-    const target = elementsOf(menuTree, 'button').find((node) => node.props['data-menu-item'] === 'conversation:c-2')
+    const target = elementsOf(menuTree, 'button').find(
+      (node) => node.props['data-dsh-sc'] === 'conversation-row' && node.props['data-conversation-id'] === 'c-2',
+    )
     assert.ok(target !== undefined, 'the conversation menu offers the other conversation')
     await target.props.onClick()
     assert.equal(state.get().conversation.id, 'c-2')
@@ -1984,16 +1993,218 @@ describe('composer and transcript affordances', () => {
       conversations: [{ id: 'c-1', title: '一', updatedAt: 1, messageCount: 1 }],
       conversation: { id: 'c-1', title: '一', provider: 'p', model: 'm', messages: [{ id: 'u1', role: 'user', text: '嗨', at: 1 }] },
     })
-    const tree = renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-delete' }, sidebar: {}, panel: {} }) })
-    const first = elementsOf(tree, 'button').find((node) => node.props['data-menu-item'] === 'action:delete')
+    const props = { tab: { id: 'tab-delete' }, sidebar: {}, panel: {} }
+    const rowDelete = (rendered) =>
+      elementsOf(rendered, 'button').find((node) => node.props['data-dsh-sc'] === 'conversation-delete-button')
+    const tree = renderBody(body, { useTabInfo: () => props })
+    const first = rowDelete(tree)
     assert.ok(first !== undefined)
     first.props.onClick()
-    assert.equal(calls.filter((call) => call.startsWith('DELETE')).length, 0, 'the first click only arms the action')
+    assert.equal(calls.filter((call) => call.startsWith('DELETE')).length, 0, 'the first click only arms the row')
 
-    const armed = renderBody(body, { useTabInfo: () => ({ tab: { id: 'tab-delete' }, sidebar: {}, panel: {} }) })
-    assert.ok(textsOf(armed).includes('再点一次确认删除'), 'the row says what the second click does')
-    const second = elementsOf(armed, 'button').find((node) => node.props['data-menu-item'] === 'action:delete')
-    await second.props.onClick()
+    const armed = renderBody(body, { useTabInfo: () => props })
+    assert.ok(textsOf(armed).includes('确认'), 'the row says what the second click does')
+    assert.equal(rowDelete(armed).props['aria-label'], '再点一次确认删除', 'the row explains itself to a reader too')
+    await rowDelete(armed).props.onClick()
     assert.equal(calls.filter((call) => call.startsWith('DELETE')).length, 1, 'the second click deletes once')
+  })
+})
+
+describe('conversation record', () => {
+  /**
+   * A host stub that holds a conversation list and records what was asked of it.
+   * @param rows - the conversations the list endpoint answers with.
+   * @returns `{ fetch, calls, state }`, where `state.rows` is the live list.
+   */
+  function conversationServer(rows) {
+    const calls = []
+    const state = { rows: rows.map((row) => ({ ...row })), deleted: new Set() }
+    const fetch = async (url, init) => {
+      const path = String(url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      calls.push(method + ' ' + path + (init?.body ? ' ' + init.body : ''))
+      if (path.endsWith('/dsh-sidebar-chat/conversations') && method === 'GET') {
+        return jsonResponse({
+          ok: true,
+          conversations: state.rows.filter((row) => !state.deleted.has(row.id)),
+        })
+      }
+      const one = /\/conversations\/([^/]+)$/.exec(path)
+      if (one !== null && method === 'PATCH') {
+        const id = decodeURIComponent(one[1])
+        const body = JSON.parse(String(init.body))
+        state.rows = state.rows.map((row) => (row.id === id ? { ...row, ...body } : row))
+        return jsonResponse({ ok: true, conversation: { ...state.rows.find((row) => row.id === id), messages: [] } })
+      }
+      if (one !== null && method === 'DELETE') {
+        state.deleted.add(decodeURIComponent(one[1]))
+        return jsonResponse({ ok: true })
+      }
+      if (path.endsWith('/dsh-sidebar-chat/models')) {
+        return jsonResponse({ ok: true, search: true, default: { provider: 'p', model: 'm' }, groups: [], failures: [] })
+      }
+      return jsonResponse({ ok: false, error: 'unexpected ' + method + ' ' + path }, false)
+    }
+    return { fetch, calls, state }
+  }
+
+  /** The rows the panel drew, in order. */
+  function rowsOf(tree) {
+    return elementsOf(tree, 'button').filter((node) => node.props['data-dsh-sc'] === 'conversation-row')
+  }
+
+  /** One row's wrapper, so its actions can be found without guessing order. */
+  function itemOf(tree, id) {
+    return elementsOf(tree, 'div').find(
+      (node) => node.props['data-dsh-sc'] === 'conversation-item' && node.props['data-conversation-id'] === id,
+    )
+  }
+
+  /** The button with one `data-dsh-sc` inside a subtree. */
+  function buttonIn(node, marker) {
+    return elementsOf(node, 'button').find((entry) => entry.props['data-dsh-sc'] === marker)
+  }
+
+  /** Let the async handlers behind a click finish. */
+  async function settle() {
+    for (let tick = 0; tick < 20; tick += 1) await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  /** Midnight today, so the fixtures do not depend on the hour the suite runs. */
+  function midnight() {
+    const start = new Date()
+    start.setHours(0, 0, 0, 0)
+    return start.getTime()
+  }
+
+  async function openPanel(server, rows, seed) {
+    const { plugin, renderBody } = await loadClient({ withPrimitives: true, fetch: server.fetch })
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    const body = componentOf(ctx, 'sidebar.right.pane.tab')
+    const state = plugin._internal.stateOf('tab-record')
+    state.set({
+      status: 'ready',
+      menu: 'conversations',
+      conversations: rows,
+      conversation: { id: 'c-1', title: '一', provider: 'p', model: 'm', messages: [] },
+      ...seed,
+    })
+    const props = { tab: { id: 'tab-record' }, sidebar: {}, panel: {} }
+    return { renderBody: () => renderBody(body, { useTabInfo: () => props }), state }
+  }
+
+  it('filters on the title and on the preview the one-line row keeps as a tooltip', async () => {
+    const rows = [
+      { id: 'c-1', title: '看图', preview: '这张图里有什么', updatedAt: Date.now(), messageCount: 3 },
+      { id: 'c-2', title: '部署', preview: '怎么配置反向代理', updatedAt: Date.now(), messageCount: 2 },
+    ]
+    const server = conversationServer(rows)
+    const { renderBody } = await openPanel(server, rows)
+    const search = () => elementsOf(renderBody(), 'input').find((node) => node.props['data-dsh-sc'] === 'conversation-search')
+
+    assert.deepEqual(rowsOf(renderBody()).map((node) => node.props['data-conversation-id']), ['c-1', 'c-2'])
+    assert.ok(
+      String(rowsOf(renderBody())[1].props.title).includes('怎么配置反向代理'),
+      'the row still says what the conversation was about, without spending a second line on it',
+    )
+    assert.ok(
+      !textsOf(rowsOf(renderBody())[1]).includes('怎么配置反向代理'),
+      'the excerpt is not printed inline: one line per record is the whole point',
+    )
+
+    search().props.onChange({ target: { value: '部署' } })
+    assert.deepEqual(rowsOf(renderBody()).map((node) => node.props['data-conversation-id']), ['c-2'])
+
+    // A body word matches too: the preview is part of what is searched.
+    search().props.onChange({ target: { value: '反向代理' } })
+    assert.deepEqual(rowsOf(renderBody()).map((node) => node.props['data-conversation-id']), ['c-2'])
+
+    search().props.onChange({ target: { value: '没有这个' } })
+    assert.equal(rowsOf(renderBody()).length, 0)
+    assert.ok(textsOf(renderBody()).some((text) => text.includes('没有匹配「没有这个」')))
+  })
+
+  it('groups the list by when each conversation was last touched', async () => {
+    const day = 24 * 60 * 60 * 1000
+    const rows = [
+      { id: 'c-1', title: '今天的', updatedAt: midnight() + 1000, messageCount: 1 },
+      { id: 'c-2', title: '昨天的', updatedAt: midnight() - 12 * 60 * 60 * 1000, messageCount: 1 },
+      { id: 'c-3', title: '上周的', updatedAt: midnight() - 40 * day, messageCount: 1 },
+    ]
+    const server = conversationServer(rows)
+    const { renderBody } = await openPanel(server, rows)
+    const tree = renderBody()
+    const headings = elementsOf(tree, 'div')
+      .filter((node) => node.props.className === 'dsh-sc-pickerGroup')
+      .map((node) => textsOf(node).join(''))
+    assert.deepEqual(headings, ['今天', '昨天', '更早'])
+    assert.deepEqual(rowsOf(tree).map((node) => node.props['data-conversation-id']), ['c-1', 'c-2', 'c-3'])
+  })
+
+  it('renames a conversation in place and sends only the title', async () => {
+    const rows = [{ id: 'c-1', title: '旧名字', updatedAt: Date.now(), messageCount: 2 }]
+    const server = conversationServer(rows)
+    const { renderBody, state } = await openPanel(server, rows)
+
+    buttonIn(itemOf(renderBody(), 'c-1'), 'conversation-rename-button').props.onClick()
+    const field = elementsOf(renderBody(), 'input').find((node) => node.props['data-dsh-sc'] === 'conversation-rename')
+    assert.equal(field.props.value, '旧名字', 'the field starts from the current title')
+
+    field.props.onChange({ target: { value: '  新名字  ' } })
+    const edited = elementsOf(renderBody(), 'input').find((node) => node.props['data-dsh-sc'] === 'conversation-rename')
+    edited.props.onKeyDown({ key: 'Enter', preventDefault() {} })
+    await settle()
+
+    const patch = server.calls.find((call) => call.startsWith('PATCH'))
+    assert.ok(patch !== undefined, 'the rename reaches the host')
+    assert.deepEqual(JSON.parse(patch.slice(patch.indexOf('{'))), { title: '新名字' }, 'whitespace is trimmed, nothing else is sent')
+    assert.equal(state.get().conversation.title, '新名字', 'the header follows the rename')
+    assert.equal(state.get().conversations[0].title, '新名字', 'the list in the panel follows it too')
+  })
+
+  it('deletes a row that is not the one on screen, and stays where it is', async () => {
+    const rows = [
+      { id: 'c-1', title: '开着的', updatedAt: Date.now(), messageCount: 2 },
+      { id: 'c-2', title: '想删的', updatedAt: Date.now() - 1000, messageCount: 1 },
+    ]
+    const server = conversationServer(rows)
+    const { renderBody, state } = await openPanel(server, rows)
+
+    const target = () => buttonIn(itemOf(renderBody(), 'c-2'), 'conversation-delete-button')
+    target().props.onClick()
+    assert.equal(server.calls.filter((call) => call.startsWith('DELETE')).length, 0, 'one click only arms that row')
+    assert.equal(
+      buttonIn(itemOf(renderBody(), 'c-1'), 'conversation-delete-button').props['aria-label'],
+      '删除会话',
+      'arming one row does not arm the others',
+    )
+
+    await target().props.onClick()
+    await settle()
+    const deletes = server.calls.filter((call) => call.startsWith('DELETE'))
+    assert.equal(deletes.length, 1)
+    assert.ok(deletes[0].endsWith('/conversations/c-2'), 'only the clicked row is removed')
+    assert.equal(state.get().conversation.id, 'c-1', 'the tab keeps showing what it was showing')
+  })
+
+  it('clears only the conversations that never got a message', async () => {
+    const rows = [
+      { id: 'c-1', title: '开着的', updatedAt: Date.now(), messageCount: 2 },
+      { id: 'c-2', title: '新对话', updatedAt: Date.now() - 1000, messageCount: 0 },
+      { id: 'c-3', title: '新对话', updatedAt: Date.now() - 2000, messageCount: 0 },
+    ]
+    const server = conversationServer(rows)
+    const { renderBody } = await openPanel(server, rows)
+
+    const clear = elementsOf(renderBody(), 'button').find(
+      (node) => node.props['data-dsh-sc'] === 'conversation-clear-empty',
+    )
+    assert.ok(textsOf(renderBody()).includes('清空 2 个空会话'), 'the action says how many it would remove')
+
+    await clear.props.onClick()
+    await settle()
+    const deletes = server.calls.filter((call) => call.startsWith('DELETE')).map((call) => call.split('/').pop())
+    assert.deepEqual(deletes.sort(), ['c-2', 'c-3'], 'the conversation with messages survives')
   })
 })
