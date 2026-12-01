@@ -492,9 +492,9 @@ describe('client bundle', () => {
     assert.equal(definition.guide.length, 1)
     assert.equal(definition.guide[0].id, 'chat')
 
-    // The composer button, then the tab body and its chip title.
+    // Only the tab body and its chip title: the composer has no entry of its
+    // own any more, the right sidebar's guide entry is the single way in.
     assert.deepEqual(Array.from(ctx.slots.declare), [
-      'conversation.input.left',
       'sidebar.right.pane.tab',
       'sidebar.right.pane.tab.title',
     ])
