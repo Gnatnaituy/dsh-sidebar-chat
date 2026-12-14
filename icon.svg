@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="Chat bubble">
+  <defs>
+    <linearGradient id="dsh-chat-bubble" x1="18" y1="5.2" x2="18" y2="31.2" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#9387FF"/>
+      <stop offset="1" stop-color="#705FF0"/>
+    </linearGradient>
+  </defs>
+  <path d="M16.8 22.8 11 30.9C10.2 32 8.6 31.5 8.7 30L8.6 22.8Z" fill="url(#dsh-chat-bubble)"/>
+  <rect x="4.4" y="5.2" width="27.2" height="18.8" rx="6.4" fill="url(#dsh-chat-bubble)"/>
+  <g fill="#ffffff">
+    <circle cx="11.9" cy="14.6" r="1.72"/>
+    <circle cx="18" cy="14.6" r="1.72"/>
+    <circle cx="24.1" cy="14.6" r="1.72"/>
+  </g>
+</svg>
